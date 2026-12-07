@@ -43,7 +43,7 @@ if 'firebase' not in st.session_state:
 
 
 if 'gemini' in st.session_state:
-    if not hasattr(st.session_state.gemini, 'VERSION') or st.session_state.gemini.VERSION < 2:
+    if not hasattr(st.session_state.gemini, 'VERSION') or st.session_state.gemini.VERSION < 3:
         del st.session_state.gemini
 
 if 'gemini' not in st.session_state:
@@ -149,6 +149,9 @@ if st.session_state.stage == 1:
                 
                 # 2. Extract Text from PDF (Immediately without storage upload)
                 extracted_text = extract_text_from_pdf(uploaded_file)
+                if not extracted_text or not extracted_text.strip():
+                    st.error("PDF에서 텍스트를 추출하지 못했습니다. 이미지로 스캔된 PDF가 아닌 텍스트 선택이 가능한 PDF 파일을 업로드해 주세요.")
+                    st.stop()
                 
                 # 3. Create Context Caches
                 # Filename mapping based on user input
@@ -172,7 +175,8 @@ if st.session_state.stage == 1:
                 pro_cache = st.session_state.gemini.create_context_cache(
                     model_name=st.session_state.gemini.pro_model,
                     checklist_path="ref/checklist.md",
-                    pedagogy_path=pedagogy_path
+                    pedagogy_path=pedagogy_path,
+                    plan_text=extracted_text
                 )
                 pro_cache_name = pro_cache.name if pro_cache else None
 
@@ -182,7 +186,8 @@ if st.session_state.stage == 1:
                     flash_cache = st.session_state.gemini.create_context_cache(
                         model_name=st.session_state.gemini.flash_model,
                         checklist_path="ref/checklist.md",
-                        pedagogy_path=pedagogy_path
+                        pedagogy_path=pedagogy_path,
+                        plan_text=extracted_text
                     )
                     flash_cache_name = flash_cache.name if flash_cache else None
                 
@@ -284,7 +289,11 @@ elif st.session_state.stage == 3:
                     ]
                     
                     response_text = st.session_state.gemini.chat_stage3(
-                        prompt, history, st.session_state.flash_cache_name
+                        prompt,
+                        history,
+                        st.session_state.flash_cache_name,
+                        plan_text=st.session_state.get("extracted_text"),
+                        feedback=st.session_state.get("feedback")
                     )
                     model_display = st.session_state.gemini.flash_model
                 
@@ -409,10 +418,22 @@ elif st.session_state.stage == 4:
                         # AI에게 현재 턴 정보를 주어 종료 판단을 돕게 함
                         context_msg = f"[현재 대화 턴: {st.session_state.topic_turn_count}회]\n{prompt}"
                         
+                        opening_question = (
+                            st.session_state.messages_stage4[0]["content"]
+                            if st.session_state.messages_stage4 and st.session_state.messages_stage4[0]["role"] == "assistant"
+                            else None
+                        )
+                        
                         # Gemini의 유연한 응답 (최대 1회 재시도)
                         for attempt in range(2):
                             response_json = st.session_state.gemini.socratic_chat_stage4(
-                                context_msg, history, st.session_state.flash_cache_name
+                                context_msg,
+                                history,
+                                st.session_state.flash_cache_name,
+                                plan_text=st.session_state.get("extracted_text"),
+                                feedback=st.session_state.get("feedback"),
+                                current_topic=current_topic,
+                                opening_question=opening_question
                             )
                             # 종료 상태가 아닐 때만 소크라테스식 질문 검증
                             ai_is_finished = response_json.get('is_finished', False)
