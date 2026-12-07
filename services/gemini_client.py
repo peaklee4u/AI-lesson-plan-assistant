@@ -5,7 +5,7 @@ from typing import List, Dict, Any, Optional
 import json
 
 class GeminiService:
-    VERSION = 2
+    VERSION = 3
 
     def __init__(self, api_key: str):
         self.client = genai.Client(api_key=api_key)
@@ -18,7 +18,12 @@ class GeminiService:
         with open(f"prompts/{filename}", "r", encoding="utf-8") as f:
             return f.read()
 
-    def build_reference_context(self, checklist_path: str, pedagogy_path: Optional[str] = None) -> str:
+    def build_reference_context(
+        self,
+        checklist_path: str,
+        pedagogy_path: Optional[str] = None,
+        plan_text: Optional[str] = None
+    ) -> str:
         with open(checklist_path, "r", encoding="utf-8") as f:
             checklist_content = f.read()
 
@@ -29,16 +34,25 @@ class GeminiService:
             pedagogy_content = "특정 교수학습모형이 선택되지 않았습니다. 일반 교수설계 원리를 적용하세요."
 
         reference_text = f"# 평가 체크리스트\n{checklist_content}\n\n# 교수학습모형\n{pedagogy_content}"
+        if plan_text:
+            reference_text += f"\n\n# 학생이 업로드한 1차 수업지도안\n{plan_text}"
         self.reference_context = reference_text
         return reference_text
 
-    def create_context_cache(self, model_name: str, checklist_path: str, pedagogy_path: Optional[str] = None):
+    def create_context_cache(
+        self,
+        model_name: str,
+        checklist_path: str,
+        pedagogy_path: Optional[str] = None,
+        plan_text: Optional[str] = None
+    ):
         """
-        Creates an explicit Context Cache for the specified model with the rubric and pedagogy docs.
+        Creates an explicit Context Cache for the specified model with the rubric, pedagogy docs,
+        and the student's uploaded lesson plan.
         Falls back gracefully to implicit caching (returning None) if explicit caching is unavailable
         or if the content does not meet the minimum token threshold.
         """
-        reference_text = self.build_reference_context(checklist_path, pedagogy_path)
+        reference_text = self.build_reference_context(checklist_path, pedagogy_path, plan_text=plan_text)
 
         cached_content = [
             types.Content(role="user", parts=[
@@ -123,13 +137,44 @@ class GeminiService:
             print(f"DEBUG: Stage 2 Gemini Error: {error_msg}")
             return {"error": f"AI 분석 중 오류가 발생했습니다: {error_msg}", "raw": error_msg}
 
-    def chat_stage3(self, message: str, history: List[types.Content], cache_name: Optional[str] = None) -> str:
+    def _format_feedback_context(self, feedback: Optional[Any]) -> str:
+        if not feedback:
+            return ""
+        if isinstance(feedback, str):
+            return feedback
+        try:
+            clean_feedback = {k: v for k, v in feedback.items() if k != "generatedAt"} if isinstance(feedback, dict) else feedback
+            return json.dumps(clean_feedback, ensure_ascii=False, indent=2)
+        except Exception:
+            return str(feedback)
+
+    def chat_stage3(
+        self,
+        message: str,
+        history: List[types.Content],
+        cache_name: Optional[str] = None,
+        plan_text: Optional[str] = None,
+        feedback: Optional[Any] = None
+    ) -> str:
         """
         Stage 3: Student-led chat using Gemini 3.8 Flash.
         """
         instruction = self.load_prompt("stage3_student_led.txt")
-        # Injects instruction to the current turn's message for Cache compatibility
-        combined_message = f"[SYSTEM PROTOCOL: PASSIVE Q&A]\n{instruction}\n\n[STUDENT QUESTION]\n{message}"
+        context_sections = []
+        if plan_text and (not cache_name and plan_text not in self.reference_context):
+            context_sections.append(f"[학생이 업로드한 1차 수업지도안]\n{plan_text}")
+        feedback_str = self._format_feedback_context(feedback)
+        if feedback_str:
+            context_sections.append(f"[2단계 AI 분석 피드백]\n{feedback_str}")
+        context_block = ("\n\n".join(context_sections) + "\n\n") if context_sections else ""
+
+        # Injects instruction & session context to the current turn's message for Cache compatibility
+        combined_message = (
+            f"[SYSTEM PROTOCOL: PASSIVE Q&A]\n{instruction}\n"
+            f"반드시 학생이 업로드한 1차 수업지도안의 실제 내용과 2단계 AI 분석 피드백을 구체적으로 근거 삼아 질문에 답변하세요.\n\n"
+            f"{context_block}"
+            f"[STUDENT QUESTION]\n{message}"
+        )
 
         # Build contents
         contents = history + [types.Content(role="user", parts=[types.Part(text=combined_message)])]
@@ -168,7 +213,16 @@ class GeminiService:
             print(f"DEBUG: Stage 4 Topic Queue Error: {error_msg}")
             return {"untreated_elements": [{"element": "분석 오류", "rationale": f"쟁점을 추출하는 중 오류가 발생했습니다: {error_msg}"}]}
 
-    def socratic_chat_stage4(self, message: str, history: List[types.Content], cache_name: Optional[str] = None) -> Dict[str, Any]:
+    def socratic_chat_stage4(
+        self,
+        message: str,
+        history: List[types.Content],
+        cache_name: Optional[str] = None,
+        plan_text: Optional[str] = None,
+        feedback: Optional[Any] = None,
+        current_topic: Optional[Dict[str, Any]] = None,
+        opening_question: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
         Stage 4: Socratic chat using Gemini 3.8 Flash.
         Returns a JSON with:
@@ -177,7 +231,26 @@ class GeminiService:
         - "pedagogical_rationale": Why AI chose this response
         """
         instruction = self.load_prompt("stage4_socratic.txt")
-        combined_message = f"[SYSTEM PROTOCOL: SOCRATIC COACHING]\n{instruction}\n\n[STUDENT INPUT]\n{message}"
+        context_sections = []
+        if plan_text and (not cache_name and plan_text not in self.reference_context):
+            context_sections.append(f"[학생이 업로드한 1차 수업지도안]\n{plan_text}")
+        feedback_str = self._format_feedback_context(feedback)
+        if feedback_str:
+            context_sections.append(f"[2단계 AI 분석 피드백]\n{feedback_str}")
+        if current_topic:
+            topic_element = current_topic.get("element", "")
+            topic_rationale = current_topic.get("rationale", "")
+            context_sections.append(f"[현재 성찰 쟁점]\n- 항목: {topic_element}\n- 분석 근거: {topic_rationale}")
+        if opening_question:
+            context_sections.append(f"[이 쟁점에서 AI가 처음 던진 질문]\n{opening_question}")
+        context_block = ("\n\n".join(context_sections) + "\n\n") if context_sections else ""
+
+        combined_message = (
+            f"[SYSTEM PROTOCOL: SOCRATIC COACHING]\n{instruction}\n"
+            f"반드시 학생이 업로드한 1차 수업지도안의 실제 내용과 현재 성찰 쟁점을 바탕으로 구체적으로 대화하세요.\n\n"
+            f"{context_block}"
+            f"[STUDENT INPUT]\n{message}"
+        )
 
         contents = history + [types.Content(role="user", parts=[types.Part(text=combined_message)])]
 
