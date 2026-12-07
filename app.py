@@ -42,8 +42,14 @@ if 'firebase' not in st.session_state:
 
 
 
+if 'gemini' in st.session_state:
+    if not hasattr(st.session_state.gemini, 'VERSION') or st.session_state.gemini.VERSION < 2:
+        del st.session_state.gemini
+
 if 'gemini' not in st.session_state:
     st.session_state.gemini = GeminiService(api_key=api_key)
+    if 'reference_context' in st.session_state:
+        st.session_state.gemini.reference_context = st.session_state.reference_context
 
 # Initialize Session State
 if 'stage' not in st.session_state:
@@ -148,16 +154,16 @@ if st.session_state.stage == 1:
                 # Filename mapping based on user input
                 model_map = {
                     "발견학습": "DiscoveryLearning.md",
-                    "3단계순환학습": "LearningCycle.md",
+                    "3단계 순환학습": "LearningCycle.md",
                     "5E": "5E.md",
                     "POE": "POE.md",
-                    "발생학습(생성학습)": "GenerativeLearning.md",
+                    "발생학습": "GenerativeLearning.md",
                     "개념변화모형": "ConceptualChange.md",
                     "STAD": "STAD.md",
                     "Jigsaw1": "Jigsaw1.md",
                     "Jigsaw2": "Jigsaw2.md",
                     "GI": "GI.md",
-                    "특수교육": "Special.md"		   
+                    "특수교육": "Special.md"
                 }
                 
                 model_filename = model_map.get(selected_model)
@@ -168,24 +174,29 @@ if st.session_state.stage == 1:
                     checklist_path="ref/checklist.md",
                     pedagogy_path=pedagogy_path
                 )
+                pro_cache_name = pro_cache.name if pro_cache else None
 
-                
-                flash_cache = st.session_state.gemini.create_context_cache(
-                    model_name=st.session_state.gemini.flash_model,
-                    checklist_path="ref/checklist.md",
-                    pedagogy_path=pedagogy_path
-                )
+                if st.session_state.gemini.flash_model == st.session_state.gemini.pro_model:
+                    flash_cache_name = pro_cache_name
+                else:
+                    flash_cache = st.session_state.gemini.create_context_cache(
+                        model_name=st.session_state.gemini.flash_model,
+                        checklist_path="ref/checklist.md",
+                        pedagogy_path=pedagogy_path
+                    )
+                    flash_cache_name = flash_cache.name if flash_cache else None
                 
                 # 4. Update Firestore (lessonPlanUrl field removed)
                 st.session_state.firebase.update_session(session_id, {
                     'extractedText': extracted_text,
-                    'proCacheName': pro_cache.name,
-                    'flashCacheName': flash_cache.name,
+                    'proCacheName': pro_cache_name or "implicit_cache",
+                    'flashCacheName': flash_cache_name or "implicit_cache",
                     'currentStage': 2
                 })
                 
-                st.session_state.pro_cache_name = pro_cache.name
-                st.session_state.flash_cache_name = flash_cache.name
+                st.session_state.pro_cache_name = pro_cache_name
+                st.session_state.flash_cache_name = flash_cache_name
+                st.session_state.reference_context = st.session_state.gemini.reference_context
                 st.session_state.extracted_text = extracted_text
 
                 
@@ -275,7 +286,7 @@ elif st.session_state.stage == 3:
                     response_text = st.session_state.gemini.chat_stage3(
                         prompt, history, st.session_state.flash_cache_name
                     )
-                    model_display = "gemini-3.1-flash-lite"
+                    model_display = st.session_state.gemini.flash_model
                 
                 st.markdown(response_text)
                 st.session_state.messages_stage3.append({"role": "assistant", "content": response_text})
@@ -339,7 +350,10 @@ elif st.session_state.stage == 4:
         
         # Initial Question from AI (if starting new topic)
         if not st.session_state.messages_stage4:
-            first_q = f"'{current_topic['element']}'에 대해 먼저 이야기를 나눠보고 싶습니다. {current_topic['rationale']}와 관련하여, {current_topic['element']}를 지도안에 어떻게 반영하고자 하셨는지 설명해 주실 수 있나요?"
+            first_q = current_topic.get('socratic_prompt_seed')
+            if not first_q:
+                first_q = f"'{current_topic['element']}'에 대해 먼저 이야기를 나눠보고 싶습니다. {current_topic['rationale']}와 관련하여, {current_topic['element']}를 지도안에 어떻게 반영하고자 하셨는지 설명해 주실 수 있나요?"
+            
             st.session_state.messages_stage4.append({"role": "assistant", "content": first_q})
             st.session_state.firebase.save_message(
                 st.session_state.session_id, "ai", 4, first_q, "system_seed", {}, current_topic['element']
@@ -349,16 +363,6 @@ elif st.session_state.stage == 4:
         for msg in st.session_state.messages_stage4:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
-
-        # If it's the start of a topic, AI asks the first question
-        if st.session_state.topic_turn_count == 0 and not st.session_state.messages_stage4:
-            first_q = current_topic['socratic_prompt_seed']
-            with st.chat_message("assistant"):
-                st.markdown(first_q)
-            st.session_state.messages_stage4.append({"role": "assistant", "content": first_q})
-            st.session_state.firebase.save_message(
-                st.session_state.session_id, "ai", 4, first_q, "system_seed", {}, current_topic['element']
-            )
 
         # 쟁점별 대화 종료 여부를 세션 스테이트로 관리
         if "topic_is_finished" not in st.session_state:
@@ -390,10 +394,17 @@ elif st.session_state.stage == 4:
                 # 2. Gemini 호출
                 with st.chat_message("assistant"):
                     with st.spinner("생각 중..."):
-                        history = [
-                            types.Content(role="user" if m["role"] == "user" else "model", parts=[types.Part(text=m["content"])])
-                            for m in st.session_state.messages_stage4[:-1]
-                        ]
+                        # Gemini API rules: History must alternate user/model and START with user.
+                        # Since Stage 4 often starts with an AI question, we handle it.
+                        history = []
+                        for i, m in enumerate(st.session_state.messages_stage4[:-1]):
+                            # Skip the very first message if it's from the assistant to satisfy 'start with user' rule
+                            if i == 0 and m["role"] == "assistant":
+                                continue
+                            history.append(types.Content(
+                                role="user" if m["role"] == "user" else "model", 
+                                parts=[types.Part(text=m["content"])]
+                            ))
                         
                         # AI에게 현재 턴 정보를 주어 종료 판단을 돕게 함
                         context_msg = f"[현재 대화 턴: {st.session_state.topic_turn_count}회]\n{prompt}"
@@ -427,10 +438,10 @@ elif st.session_state.stage == 4:
                         
                         # 3. Firestore 저장
                         st.session_state.firebase.save_message(
-                            st.session_state.session_id, "student", 4, prompt, "gemini-3.1-flash-lite", {}, current_topic['element']
+                            st.session_state.session_id, "student", 4, prompt, st.session_state.gemini.flash_model, {}, current_topic['element']
                         )
                         st.session_state.firebase.save_message(
-                            st.session_state.session_id, "ai", 4, ai_text, "gemini-3.1-flash-lite", 
+                            st.session_state.session_id, "ai", 4, ai_text, st.session_state.gemini.flash_model, 
                             {"rationale": response_json.get("pedagogical_rationale"), "isFinished": st.session_state.topic_is_finished, "turn": st.session_state.topic_turn_count}, 
                             current_topic['element']
                         )
